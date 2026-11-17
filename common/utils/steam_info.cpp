@@ -299,6 +299,32 @@ bool is_appid_magic(uint32_t magic)
 	return (magic & 0xff'ff'ff'00) == 0x07'56'44'00;
 }
 
+// Library artwork downloaded by the Steam client: the cover, then the header, either directly in
+// appcache/librarycache/<appid>/ or in a hashed subdirectory of it, then the small JPEG icon
+std::optional<std::filesystem::path> library_artwork(const std::filesystem::path & root, uint32_t app_id, const std::string & clienticon)
+{
+	const auto library_dir = root / "appcache/librarycache" / std::to_string(app_id);
+	std::error_code ec;
+	if (not std::filesystem::is_directory(library_dir, ec))
+		return {};
+
+	for (const char * name: {"library_600x900.jpg", "library_capsule.jpg", "header.jpg", "library_header.jpg"})
+	{
+		if (std::filesystem::exists(library_dir / name, ec))
+			return library_dir / name;
+		for (const auto & entry: std::filesystem::directory_iterator(library_dir, ec))
+		{
+			if (entry.is_directory(ec) and std::filesystem::exists(entry.path() / name, ec))
+				return entry.path() / name;
+		}
+	}
+
+	if (auto icon_path = library_dir / (clienticon + ".jpg"); not clienticon.empty() and std::filesystem::exists(icon_path, ec))
+		return icon_path;
+
+	return {};
+}
+
 void try_parse_application(std::vector<wivrn::steam::application> & out, std::filesystem::path root, uint32_t app_id, binary_reader & in, app_data & v, const std::vector<std::string> * string_table)
 {
 	try
@@ -311,7 +337,10 @@ void try_parse_application(std::vector<wivrn::steam::application> & out, std::fi
 			item.appid = app_id;
 			item.url = std::format("steam://launch/{}/VR", app_id);
 
-			if (auto icon_path = root / "steam/games" / (v.clienticon + ".ico"); std::filesystem::exists(icon_path))
+			if (auto artwork = library_artwork(root, app_id, v.clienticon))
+				item.icon = *artwork;
+
+			else if (auto icon_path = root / "steam/games" / (v.clienticon + ".ico"); std::filesystem::exists(icon_path))
 				item.icon = icon_path;
 
 			else if (auto icon_path = root / "steam/games" / (v.linuxclienticon + ".zip"); std::filesystem::exists(icon_path))

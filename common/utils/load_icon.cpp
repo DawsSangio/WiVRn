@@ -21,8 +21,11 @@
 #include <archive.h>
 #include <archive_entry.h>
 #include <bit>
+#include <algorithm>
 #include <cairo.h>
+#include <cstring>
 #include <fstream>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <librsvg/rsvg.h>
 #include <png.h>
 #include <span>
@@ -556,6 +559,69 @@ std::vector<wivrn::icon> try_load_png(const std::vector<std::byte> & png_data)
 	return icons;
 }
 
+// Any other format gdk-pixbuf can read (JPEG for Steam library artwork).
+// The headset shows square tiles: non-square images are centred on a transparent square.
+std::vector<wivrn::icon> try_load_pixbuf(const std::vector<std::byte> & data)
+{
+	const int max_size = 512;
+
+	GdkPixbufLoader * loader = gdk_pixbuf_loader_new();
+	bool ok = gdk_pixbuf_loader_write(loader, reinterpret_cast<const guchar *>(data.data()), data.size(), nullptr);
+	ok = gdk_pixbuf_loader_close(loader, nullptr) and ok;
+	GdkPixbuf * src = ok ? gdk_pixbuf_loader_get_pixbuf(loader) : nullptr;
+	if (not src)
+	{
+		g_object_unref(loader);
+		throw std::runtime_error("");
+	}
+
+	int w = gdk_pixbuf_get_width(src);
+	int h = gdk_pixbuf_get_height(src);
+	const double scale = std::min(1.0, double(max_size) / std::max(w, h));
+	w = std::max(1, int(w * scale));
+	h = std::max(1, int(h * scale));
+	GdkPixbuf * scaled = gdk_pixbuf_scale_simple(src, w, h, GDK_INTERP_BILINEAR);
+	g_object_unref(loader);
+	if (not scaled)
+		throw std::runtime_error("");
+	if (not gdk_pixbuf_get_has_alpha(scaled))
+	{
+		GdkPixbuf * with_alpha = gdk_pixbuf_add_alpha(scaled, false, 0, 0, 0);
+		g_object_unref(scaled);
+		scaled = with_alpha;
+		if (not scaled)
+			throw std::runtime_error("");
+	}
+
+	const int side = std::max(w, h);
+	const int x0 = (side - w) / 2;
+	const int y0 = (side - h) / 2;
+	std::vector<uint8_t> pixels(size_t(side) * side * 4, 0); // transparent
+	const int stride = gdk_pixbuf_get_rowstride(scaled);
+	const guchar * src_pixels = gdk_pixbuf_read_pixels(scaled);
+	for (int y = 0; y < h; y++)
+		memcpy(&pixels[(size_t(y + y0) * side + x0) * 4], src_pixels + size_t(y) * stride, size_t(w) * 4);
+	g_object_unref(scaled);
+
+	png_image png{
+	        .version = PNG_IMAGE_VERSION,
+	        .width = png_uint_32(side),
+	        .height = png_uint_32(side),
+	        .format = PNG_FORMAT_RGBA,
+	};
+	png_alloc_size_t png_size = 0;
+	if (not png_image_write_to_memory(&png, nullptr, &png_size, 0, pixels.data(), 0, nullptr))
+		throw std::runtime_error("");
+	std::vector<std::byte> png_data(png_size);
+	if (not png_image_write_to_memory(&png, png_data.data(), &png_size, 0, pixels.data(), 0, nullptr))
+		throw std::runtime_error("");
+	png_data.resize(png_size);
+
+	std::vector<wivrn::icon> icons;
+	icons.emplace_back(side, side, 32, std::move(png_data));
+	return icons;
+}
+
 std::unordered_map<std::filesystem::path, std::vector<wivrn::icon>> icon_cache;
 
 } // namespace
@@ -592,6 +658,13 @@ const std::vector<wivrn::icon> & wivrn::load_icon(const std::filesystem::path & 
 	try
 	{
 		return icon_cache.emplace(filename, try_load_png(data)).first->second;
+	}
+	catch (...)
+	{}
+
+	try
+	{
+		return icon_cache.emplace(filename, try_load_pixbuf(data)).first->second;
 	}
 	catch (...)
 	{}
